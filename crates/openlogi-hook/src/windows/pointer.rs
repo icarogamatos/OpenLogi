@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetShellWindow, GetWindowThreadProcessId, WindowFromPoint,
 };
 
-use super::hook::application_for_process;
+use super::hook::{application_for_process, process_outranks_us};
 use crate::{PointerContext, PointerTarget};
 
 /// Set by the native input callbacks when the window under the pointer may
@@ -238,6 +238,17 @@ fn resolve(window: HWND, process_id: Option<i32>) -> Option<PointerContext> {
             window_id: window as usize as u64,
         },
     })
+}
+
+/// Whether the window behind `target` drops input this process synthesizes:
+/// its owner runs at a higher integrity level, so UIPI filters `SendInput`.
+pub(crate) fn pointer_target_refuses_injection(target: PointerTarget) -> bool {
+    match target {
+        PointerTarget::Window { process_id, .. } => {
+            u32::try_from(process_id).is_ok_and(process_outranks_us)
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn pointer_target_is_focused(expected: PointerTarget) -> bool {

@@ -671,6 +671,10 @@ pub struct Orchestrator {
     current: usize,
     current_app: Option<String>,
     pointer_context: openlogi_hook::PointerContext,
+    /// Whether the window under the pointer drops the scrolling the agent
+    /// posts (an elevated window on Windows). A diverted wheel would scroll
+    /// nothing there, so capture plans leave it native while this holds.
+    pointer_refuses_injection: bool,
     /// The latest inventory snapshot, kept so the IPC server can answer the
     /// GUI's `inventory()` polls without re-enumerating (the agent owns all
     /// device I/O). The enum keeps "nothing checked yet" and "enumeration
@@ -939,6 +943,7 @@ impl Orchestrator {
                 app: None,
                 target: openlogi_hook::PointerTarget::Unavailable,
             },
+            pointer_refuses_injection: false,
             inventory: InventoryState::Pending,
             forced_reapply: ForcedReapply::default(),
             capture_route_generations: HashMap::new(),
@@ -1565,8 +1570,15 @@ impl Orchestrator {
             plan.dispatch.pointer =
                 self.pointer_selection(Some(&dev.config_key), app, pointer_target);
             plan.dispatch.invert_wheel = wheel_inverted(&self.config, dev);
-            plan.target.spec.divert_main_wheel =
-                main_wheel_divert(&self.config, dev, self.os_mouse_hook_available);
+            // Posted scrolling never reaches a window that refuses synthesized
+            // input, so the wheel stays native while the pointer is over one.
+            plan.target.spec.divert_main_wheel = if pointer_target.is_some()
+                && self.pointer_refuses_injection
+            {
+                None
+            } else {
+                main_wheel_divert(&self.config, dev, self.os_mouse_hook_available)
+            };
             let mut plan = plan.with_onboard(&self.config, layout);
             if let Some(keyboard) = keyboards
                 .iter()
@@ -2326,6 +2338,8 @@ impl Orchestrator {
             return false;
         }
         let previous = self.mouse_context().1;
+        self.pointer_refuses_injection =
+            openlogi_hook::pointer_target_refuses_injection(context.target);
         self.pointer_context = context;
         if self.config.app_settings.mouse_profile_target == MouseProfileTarget::Focused {
             return false;

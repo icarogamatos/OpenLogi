@@ -435,7 +435,7 @@ fn wheel_target_rejects_injection(pt: POINT) -> bool {
 /// A process object carries a no-read-up mandatory label, so asking for
 /// `PROCESS_QUERY_INFORMATION` (unlike the `_LIMITED_` right) is denied exactly
 /// when the target outranks us — the same boundary UIPI enforces on input.
-fn process_outranks_us(pid: u32) -> bool {
+pub(super) fn process_outranks_us(pid: u32) -> bool {
     // SAFETY: OpenProcess accepts a PID by value; a successful handle is owned here.
     let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
     if process.is_null() {

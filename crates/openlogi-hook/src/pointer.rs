@@ -72,6 +72,24 @@ pub fn pointer_context_supported() -> bool {
     false
 }
 
+/// Whether input this process synthesizes is dropped before it reaches
+/// `target`. True on Windows for a window whose process runs at a higher
+/// integrity level (an elevated app); always false elsewhere.
+///
+/// Scrolling the agent would post in a diverted wheel's place never arrives
+/// there, so a caller must leave that wheel native while this holds. Like
+/// [`pointer_context`], this may block and must never run in an input hook.
+#[must_use]
+pub fn pointer_target_refuses_injection(target: PointerTarget) -> bool {
+    #[cfg(target_os = "windows")]
+    return platform::pointer_target_refuses_injection(target);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target;
+        false
+    }
+}
+
 /// Verify that this exact window, not merely another window of its application,
 /// is focused now. Returns false on any lookup failure or non-window target.
 ///
