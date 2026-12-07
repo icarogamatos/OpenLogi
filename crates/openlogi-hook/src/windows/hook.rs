@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, LPARAM, LRESULT, MAX_PATH, POINT,
-    WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, LPARAM,
+    LRESULT, MAX_PATH, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentThreadId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -29,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint, XBUTTON1, XBUTTON2,
 };
 
 use openlogi_core::config::FunctionKey;
@@ -109,6 +110,10 @@ thread_local! {
     /// construction and needs no synchronization on the freeze-sensitive
     /// callback path.
     static LAST_POINT: Cell<Option<POINT>> = const { Cell::new(None) };
+
+    /// The process the last wheel message was aimed at and whether it refuses
+    /// our synthesized input, so a whole spin costs one process probe.
+    static WHEEL_TARGET: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
 }
 
 type HookCallback = Arc<dyn Fn(HookEvent) -> EventDisposition + Send + Sync + 'static>;
@@ -392,6 +397,56 @@ fn clear_callback() {
     }
 }
 
+/// Whether the window under `pt` belongs to a process that refuses synthesized
+/// input from this one.
+///
+/// Windows drops `SendInput` aimed at a window whose process runs at a higher
+/// integrity level (UIPI). Suppressing a wheel message bound for such a window
+/// and replaying it would lose the scroll entirely — an elevated Hyper-V
+/// console is the common case — so those messages must pass through untouched.
+fn wheel_target_rejects_injection(pt: POINT) -> bool {
+    // SAFETY: WindowFromPoint takes the point by value and returns a window
+    // handle or null; no preconditions.
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut pid = 0;
+    // SAFETY: `hwnd` is the non-null handle just returned; `&raw mut pid` is a
+    // valid out-pointer the call writes the owning process id into.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &raw mut pid);
+    }
+    if pid == 0 {
+        return false;
+    }
+    match WHEEL_TARGET.get() {
+        Some((cached, rejects)) if cached == pid => rejects,
+        _ => {
+            let rejects = process_outranks_us(pid);
+            WHEEL_TARGET.set(Some((pid, rejects)));
+            rejects
+        }
+    }
+}
+
+/// Whether `pid` runs at a higher integrity level than this process.
+///
+/// A process object carries a no-read-up mandatory label, so asking for
+/// `PROCESS_QUERY_INFORMATION` (unlike the `_LIMITED_` right) is denied exactly
+/// when the target outranks us — the same boundary UIPI enforces on input.
+fn process_outranks_us(pid: u32) -> bool {
+    // SAFETY: OpenProcess accepts a PID by value; a successful handle is owned here.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
+    if process.is_null() {
+        // SAFETY: GetLastError immediately follows the failed open.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    // SAFETY: this locally owned handle is closed exactly once.
+    unsafe { CloseHandle(process) };
+    false
+}
+
 /// Forward the event to the next hook in the chain — the default disposition
 /// for any event we don't suppress.
 fn call_next(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -424,6 +479,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     let Some(data) = (unsafe { hook_data(lparam) }) else {
         return call_next(code, wparam, lparam);
     };
+    let is_wheel = wparam == WM_MOUSEWHEEL as WPARAM || wparam == WM_MOUSEHWHEEL as WPARAM;
+    if is_wheel && data.flags & LLMHF_INJECTED == 0 && wheel_target_rejects_injection(data.pt) {
+        return call_next(code, wparam, lparam);
+    }
     let Some(event) = translate_event(wparam, data) else {
         return call_next(code, wparam, lparam);
     };
@@ -711,6 +770,11 @@ mod tests {
             translate_event(WM_MOUSEMOVE as WPARAM, at(560, 395)).is_none(),
             "a repeated point is not motion"
         );
+    }
+
+    #[test]
+    fn this_process_does_not_outrank_itself() {
+        assert!(!process_outranks_us(std::process::id()));
     }
 
     #[test]
